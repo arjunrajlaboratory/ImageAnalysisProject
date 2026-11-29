@@ -18,6 +18,7 @@ Master index of deferred work, technical debt, and future improvements for the I
 | TODO-004 | `channelCheckboxes` list-shaped values: identify the submitter, repair saved configs | Open (workers hardened and now reject the shape; front end surveyed, submitter unidentified) | Medium | [channelcheckboxes-serialization.md](channelcheckboxes-serialization.md) | [#162](https://github.com/arjunrajlaboratory/ImageAnalysisProject/pull/162) |
 | TODO-005 | Make scoped worker builds fail when the Compose service is absent | Open | Medium | [scoped-worker-build-validation.md](scoped-worker-build-validation.md) | — |
 | TODO-006 | Align image-processing base `pyvips` with its native `libvips` | Open (worker-local compatibility pin added) | Medium | [image-processing-pyvips-binding.md](image-processing-pyvips-binding.md) | — |
+| TODO-007 | Hotspot Regions follow-ups (min-cells control, per-position percentiles, grid streaming, bulk-tag client method, unit aliases, compute split) | Open | Medium | [hotspot-regions-followups.md](hotspot-regions-followups.md) | [#184](https://github.com/arjunrajlaboratory/ImageAnalysisProject/pull/184) |
 
 ## Completed TODOs
 

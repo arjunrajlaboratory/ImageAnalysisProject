@@ -481,3 +481,103 @@ def test_proximity_regions_are_clipped_to_the_image():
     for region in regions:
         minx, miny, maxx, maxy = region.polygon.bounds
         assert minx >= 0 and miny >= 0 and maxx <= 1000 and maxy <= 800
+
+
+# --- Review round 1 ------------------------------------------------------------
+
+def test_a_single_selected_grid_cell_keeps_the_cell_at_its_centre():
+    # Simplifying a lone square with tolerance h cuts it to a half-area
+    # triangle whose diagonal passes through the square's centre.
+    h = 10.0
+    mask = np.zeros((20, 20), bool)
+    mask[5, 7] = True  # x in [70, 80), y in [50, 60)
+    ((region,),) = hotspot.masks_to_regions([mask], h)
+    (members,) = hotspot.points_in_polygons([region.outline],
+                                            np.array([[75.0, 55.0]]))
+    assert members.tolist() == [0]
+    assert region.polygon.area > 0
+
+
+def test_a_cell_on_the_edge_between_two_bands_belongs_to_exactly_one():
+    h = 10.0
+    left = np.zeros((10, 10), bool)
+    right = np.zeros((10, 10), bool)
+    left[:, :5] = True
+    right[:, 5:] = True
+    groups = hotspot.masks_to_regions([left, right], h)
+    outlines = [r.outline for group in groups for r in group]
+    on_edge = np.array([[50.0, 42.0], [20.0, 20.0], [80.0, 80.0]])
+    members = hotspot.points_in_polygons(outlines, on_edge)
+    assigned = sorted(i for idx in members for i in idx.tolist())
+    assert assigned == [0, 1, 2]  # each point once, the edge point included
+
+
+def test_grid_regions_are_clipped_to_the_image_before_the_area_filter():
+    # One 250-px grid cell over a 100 x 100 image.
+    mask = np.ones((1, 1), bool)
+    ((region,),) = hotspot.masks_to_regions([mask], 250.0,
+                                            bounds=(0, 0, 100, 100))
+    assert region.outline.bounds == pytest.approx((0, 0, 100, 100))
+    assert region.polygon.area <= 100 * 100 + 1e-6
+    assert hotspot.masks_to_regions([mask], 250.0, bounds=(0, 0, 100, 100),
+                                    min_area_px=20000) == [[]]
+
+
+def test_a_lone_cell_stays_in_the_support_on_a_coarsened_grid():
+    # A 40000-px image caps the grid at about 10 px, far above sigma = 2 px:
+    # the continuous peak 0.5/(2 pi s^2) exceeds the discrete kernel's peak.
+    points = np.array([[20003.0, 20007.0]])
+    grid = hotspot.smooth_map(points, None, 2.0, 40000, 40000,
+                              statistic='Density')
+    assert grid.support.any()
+
+
+def test_density_is_edge_corrected_at_the_image_border():
+    rng = np.random.default_rng(3)
+    points = jittered_grid(0, 1000, 0, 1000, 10, rng)  # uniform, fills image
+    grid = hotspot.smooth_map(points, None, 50, 1000, 1000,
+                              statistic='Density')
+    edge = grid.values[:, 0]
+    interior = grid.values[grid.shape[0] // 2, grid.shape[1] // 2]
+    assert np.nanmean(edge) == pytest.approx(interior, rel=0.1)
+
+
+def test_sum_is_edge_corrected_at_the_image_border():
+    rng = np.random.default_rng(4)
+    points = jittered_grid(0, 1000, 0, 1000, 10, rng)
+    grid = hotspot.smooth_map(points, np.full(len(points), 2.0), 50,
+                              1000, 1000, statistic='Sum')
+    edge = grid.values[0, :]
+    interior = grid.values[grid.shape[0] // 2, grid.shape[1] // 2]
+    assert np.nanmean(edge) == pytest.approx(interior, rel=0.1)
+
+
+def test_a_seed_on_the_image_edge_counts_for_its_region():
+    regions = hotspot.proximity_regions([Point(0, 50)], 20,
+                                        bounds=(0, 0, 100, 100))
+    assert len(regions) == 1
+    assert regions[0].seed_indices.tolist() == [0]
+
+
+def test_a_polygon_seed_mostly_outside_the_image_still_counts():
+    seed = Polygon([(-30, 40), (5, 40), (5, 60), (-30, 60)])
+    regions = hotspot.proximity_regions([seed], 10, bounds=(0, 0, 100, 100))
+    assert [r.seed_indices.tolist() for r in regions] == [[0]]
+
+
+def test_selected_share_reports_ties():
+    values = np.zeros((10, 10), np.float32)
+    values[:2, :] = 1.0  # 20% at 1, 80% tied at 0
+    percentiles = hotspot.pooled_percentiles([values])
+    (selection,) = hotspot.select_regions(values, 'Bottom percent of tissue',
+                                          20, percentiles)
+    assert hotspot.selected_percent([values], [selection.mask]) == \
+        pytest.approx(80)
+
+
+def test_check_threshold_is_the_single_percent_rule():
+    assert hotspot.check_threshold('Top percent of tissue', 100) == 100
+    for bad in (0, -1, 100.5, float('nan'), 'x', None):
+        with pytest.raises(ValueError):
+            hotspot.check_threshold('Top percent of tissue', bad)
+    assert hotspot.check_threshold('Value at least', -5) == -5

@@ -6,6 +6,7 @@ import io
 import json
 import math
 import os
+import urllib.parse
 import zipfile
 from unittest.mock import MagicMock, patch
 
@@ -26,7 +27,11 @@ class FakeGirder:
 
     def get(self, path, parameters=None):
         if path.startswith('upenn_collection/'):
-            return self.server.configurations[path.split('/')[1]]
+            configuration_id = path.split('/')[1]
+            if configuration_id not in self.server.configurations:
+                raise entrypoint.HttpError(
+                    400, 'Invalid upenn_collection id', path, 'GET')
+            return self.server.configurations[configuration_id]
         raise AssertionError(f'unexpected GET {path}')
 
     def post(self, path, json=None, parameters=None):
@@ -77,6 +82,8 @@ class FakeGirder:
 
     def uploadFileToFolder(self, folderId, filepath, **kwargs):
         assert folderId == self.server.dataset_id
+        if self.server.fail_upload:
+            raise RuntimeError('upload failed')
         item_id = f'item{len(self.server.items) + 100}'
         with open(filepath, 'rb') as f:
             data = f.read()
@@ -99,7 +106,13 @@ class FakeAnnotationClient:
                                   limit=None, offset=0):
         assert limit is None, 'an explicit limit truncates the dataset'
         assert datasetId == self.server.dataset_id
-        wanted = json.loads(tags) if tags else []
+        # The real client pastes `tags` into the URL as is ("&tags=" + tags),
+        # and the server decodes the query string: model both.
+        url = f'upenn_annotation?datasetId={datasetId}'
+        if tags:
+            url = f'{url}&tags={tags}'
+        query = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
+        wanted = json.loads(query['tags'][0]) if tags else []
         self.server.annotation_queries.append((shape, wanted))
         out = []
         for annotation in self.server.annotations.values():
@@ -112,9 +125,12 @@ class FakeAnnotationClient:
         return out
 
     def getDatasetViewsByDatasetId(self, datasetId):
-        return [{'configurationId': c} for c in self.server.configurations]
+        return [{'configurationId': c} for c in
+                list(self.server.configurations) + self.server.stale_views]
 
     def createMultipleAnnotations(self, annotations):
+        if self.server.fail_create:
+            raise RuntimeError('create failed')
         self.server.create_calls += 1
         created = []
         for annotation in annotations:
@@ -130,6 +146,10 @@ class FakeAnnotationClient:
             del self.server.annotations[annotation_id]
 
     def createMultipleConnections(self, connections):
+        for connection in connections:
+            # The server rejects a connection to an object that is gone.
+            assert connection['parentId'] in self.server.annotations
+            assert connection['childId'] in self.server.annotations
         self.server.connections.extend(connections)
         return connections
 
@@ -152,6 +172,9 @@ class FakeServer:
         self.annotation_queries = []
         self.property_batch_calls = 0
         self.value_batch_sizes = []
+        self.stale_views = []
+        self.fail_upload = False
+        self.fail_create = False
 
     def add_point(self, x, y, tags, XY=0, Z=0, Time=0, values=None):
         annotation_id = f'a{len(self.annotations)}'
@@ -236,7 +259,15 @@ def server():
 def run(server):
     """Run compute() against the fake server; returns the messages sent."""
     def _run(params, size=(1000, 1000)):
-        messages = {'error': [], 'warning': []}
+        messages = {'error': [], 'warning': [], 'titles': []}
+
+        # annotation_client.utils: send{Error,Warning}(message, title=..., info=None)
+        def record(kind, default_title):
+            def send(message, title=default_title, info=None):
+                messages[kind].append((message, info))
+                messages['titles'].append(title)
+            return send
+
         tile_client = MagicMock()
         tile_client.tiles = {'sizeX': size[0], 'sizeY': size[1],
                              'IndexRange': {'IndexXY': 2}}
@@ -246,11 +277,9 @@ def run(server):
                 patch.object(entrypoint.tiles, 'UPennContrastDataset',
                              return_value=tile_client), \
                 patch.object(entrypoint, 'sendError',
-                             side_effect=lambda m, info=None:
-                             messages['error'].append((m, info))), \
+                             side_effect=record('error', 'Error')), \
                 patch.object(entrypoint, 'sendWarning',
-                             side_effect=lambda m, info=None:
-                             messages['warning'].append((m, info))), \
+                             side_effect=record('warning', 'Warning')), \
                 patch.object(entrypoint, 'sendProgress'):
             entrypoint.compute(server.dataset_id, 'http://api', 'token',
                                params)
@@ -496,14 +525,17 @@ def test_non_finite_and_missing_values_are_dropped_with_a_warning(server, run):
     server.add_point(20, 10, ['cell'])  # no value at all
     server.add_point(30, 10, ['cell'], values={'propBM': {'Area': 'NaN'}})
     messages = run(make_params(Property='Blob metrics/Area'))
-    assert any('3' in (m + (info or '')) for m, info in messages['warning'])
+    assert any(m == '3 cells have no usable value'
+               for m, _ in messages['warning'])
 
 
-def test_no_cells_warns_and_writes_nothing(server, run):
+def test_no_cells_fails_and_keeps_the_previous_run(server, run):
     server.add_point(10, 10, ['other'])
-    messages = run(make_params(Statistic='Density'))
-    assert messages['warning']
+    mine = server.add_polygon([(0, 0), (5, 0), (5, 5)], ['hotspot-run:tool1'])
+    with pytest.raises(ValueError, match='cell'):
+        run(make_params(Statistic='Density'))
     assert server.created == [] and server.map_items() == []
+    assert mine in server.annotations
 
 
 def test_empty_threshold_warns(server, run):
@@ -773,11 +805,13 @@ def test_proximity_regions_link_seeds_and_nearby_cells(server, run):
     assert server.map_items() == []
 
 
-def test_proximity_with_no_seeds_warns(server, run):
+def test_proximity_with_no_seeds_fails_and_keeps_the_previous_run(server,
+                                                                run):
     server.add_point(10, 10, ['cell'])
-    messages = run(make_params(Mode='Proximity to tag',
-                               **{'Seed tags': ['duct']}))
-    assert messages['warning'] and server.created == []
+    mine = server.add_polygon([(0, 0), (5, 0), (5, 5)], ['hotspot-run:tool1'])
+    with pytest.raises(ValueError, match='seed'):
+        run(make_params(Mode='Proximity to tag', **{'Seed tags': ['duct']}))
+    assert server.created == [] and mine in server.annotations
 
 
 def test_locations_never_share_a_region(server, run):
@@ -869,3 +903,123 @@ def test_proximity_regions_stay_inside_the_image(server, run):
     (region,) = [a for a in server.created if a['shape'] == 'polygon']
     assert min(c['x'] for c in region['coordinates']) >= 0
     assert min(c['y'] for c in region['coordinates']) >= 0
+
+
+# --- Review round 1 ------------------------------------------------------------
+
+def test_warnings_send_their_detail_as_info_not_as_the_title(server, run):
+    rng = np.random.default_rng(0)
+    blob_field(server, rng)
+    server.add_property('propBM', 'Blob metrics')
+    params = make_params(Property='Blob metrics/Area')
+    params['scales'] = {}
+    messages = run(params)
+    assert messages['warning']
+    assert set(messages['titles']) == {'Warning'}
+    assert all(info for _, info in messages['warning'])
+
+
+@pytest.mark.parametrize('tag', ['CD4+ T', 'T&B', 'cluster #1', '50%'])
+def test_tags_with_url_characters_find_their_cells(server, run, tag):
+    seeds = [server.add_point(200 + dx, 200, [tag]) for dx in (0, 10)]
+    run(make_params(Mode='Proximity to tag',
+                    **{'Cell tags': [tag], 'Seed tags': [tag],
+                       'Radius (µm)': 30, 'Tag members': f'{tag} near'}))
+    assert {c['childId'] for c in server.connections} == set(seeds)
+    # ... and a re-run finds the previous member tag to remove it.
+    run(make_params(Mode='Proximity to tag',
+                    **{'Cell tags': [tag], 'Seed tags': [tag],
+                       'Radius (µm)': 30, 'Tag members': 'renamed'}))
+    assert not any(f'{tag} near' in a['tags']
+                   for a in server.annotations.values())
+
+
+def test_a_rerun_does_not_take_its_own_regions_as_cells(server, run):
+    # The tool's output tag is also its cell tag: on a re-run, the previous
+    # regions carry 'cell' and must not be read as cells or seeds.
+    seeds = [server.add_point(200 + dx, 200, ['cell']) for dx in (0, 10, 20)]
+    params = make_params(Mode='Proximity to tag', tags=('cell',),
+                         **{'Seed tags': ['cell'], 'Radius (µm)': 30})
+    run(params)
+    run(params)
+    regions = [a for a in server.annotations.values()
+               if 'hotspot-run:tool1' in a['tags']]
+    assert len(regions) == 1
+    region_ids = {a['_id'] for a in server.created}
+    assert {c['childId'] for c in server.connections
+            if c['parentId'] == regions[0]['_id']} == set(seeds)
+    assert not region_ids & {c['childId'] for c in server.connections}
+
+
+def test_a_misspelled_sub_key_fails_and_lists_the_sub_keys(server, run):
+    rng = np.random.default_rng(0)
+    blob_field(server, rng)
+    server.add_property('propBM', 'Blob metrics')
+    with pytest.raises(ValueError) as error:
+        run(make_params(Property='Blob metrics/Aera'))
+    assert "'Area'" in str(error.value) and "'Perimeter'" in str(error.value)
+    assert server.created == [] and server.map_items() == []
+
+
+@pytest.mark.parametrize('overrides', [
+    {'Mode': 'Proximity to tag', 'Seed tags': ['duct'],
+     'Create regions': False},
+    {'Create regions': False, 'Save map layer': False, 'Statistic': 'Density'},
+])
+def test_settings_that_write_nothing_are_rejected(server, run, overrides):
+    server.add_point(10, 10, ['cell'])
+    server.add_point(10, 10, ['duct'])
+    with pytest.raises(ValueError, match='nothing'):
+        run(make_params(**overrides))
+
+
+def test_a_failed_map_upload_keeps_the_previous_map(server, run):
+    rng = np.random.default_rng(0)
+    blob_field(server, rng)
+    server.add_property('propBM', 'Blob metrics')
+    server.items['old'] = {'_id': 'old', 'name': 'hotspot_map_tool1.npz',
+                           'meta': {'nimbusScalarMap': {'toolId': 'tool1'}}}
+    server.fail_upload = True
+    with pytest.raises(RuntimeError):
+        run(make_params(Property='Blob metrics/Area',
+                        **{'Create regions': False}))
+    assert 'old' in server.items
+
+
+def test_a_failed_region_write_keeps_the_previous_regions(server, run):
+    rng = np.random.default_rng(0)
+    blob_field(server, rng)
+    server.add_property('propBM', 'Blob metrics')
+    mine = server.add_polygon([(0, 0), (5, 0), (5, 5)], ['hotspot-run:tool1'])
+    server.fail_create = True
+    with pytest.raises(RuntimeError):
+        run(make_params(Property='Blob metrics/Area'))
+    assert mine in server.annotations
+
+
+def test_a_view_naming_a_deleted_configuration_is_skipped(server, run):
+    rng = np.random.default_rng(0)
+    blob_field(server, rng)
+    server.add_property('propBM', 'Blob metrics')
+    server.stale_views.append('deletedcfg')
+    messages = run(make_params(Property='Blob metrics/Area'))
+    assert messages['error'] == [] and server.created
+
+
+def test_tied_values_warn_with_the_requested_and_selected_share(server, run):
+    # Fraction above cutoff with positive cells in one corner only: most of
+    # the tissue is exactly 0, so "bottom 20%" selects far more.
+    for x in range(5, 1000, 10):
+        for y in range(5, 1000, 10):
+            positive = x < 200 and y < 200
+            server.add_point(x, y, ['cell'],
+                             values={'propBM': {'Area': 5.0 if positive
+                                                else 0.0}})
+    server.add_property('propBM', 'Blob metrics')
+    messages = run(make_params(Property='Blob metrics/Area',
+                               Statistic='Fraction above cutoff', Cutoff=1,
+                               **{'Threshold type': 'Bottom percent of tissue',
+                                  'Threshold': 20}))
+    assert any('tie' in (m + (info or '')).lower() and '20%' in (info or '')
+               for m, info in messages['warning'])
+

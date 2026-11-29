@@ -20,6 +20,7 @@ import os
 import re
 import sys
 import tempfile
+import urllib.parse
 from collections import OrderedDict
 from dataclasses import dataclass, field
 
@@ -27,6 +28,7 @@ import annotation_client.annotations as annotations
 import annotation_client.tiles as tiles
 import annotation_client.workers as workers
 from annotation_client.utils import sendError, sendProgress, sendWarning
+from girder_client import HttpError
 
 import annotation_utilities.annotation_tools as annotation_tools
 
@@ -38,6 +40,9 @@ VALUE_BATCH_SIZE = 50000
 CONNECTION_BATCH_SIZE = 10000
 TAG_UPDATE_BATCH_SIZE = 5000
 DELETE_BATCH_SIZE = 10000
+# A percent selection that ties make differ from the request by more than
+# this many points of tissue gets a warning (as the map panel shows it).
+TIE_WARNING_POINTS = 5.0
 # A run that would write more regions than this is almost always a radius far
 # below the spacing between cells (the map is noise); refuse it before writing.
 MAX_REGIONS = 50000
@@ -133,8 +138,10 @@ def interface(image, apiUrl, token):
             'items': hotspot.THRESHOLD_TYPES,
             'default': 'Top percent of tissue',
             'tooltip': ('Property mode. Percent types use the share of tissue '
-                        'area; value types use the map\'s value; quantile '
-                        'bands split the tissue into fifths (band 1 highest).'),
+                        'area, pooled over every XY/Z/Time; value types use '
+                        'the map\'s value; quantile bands split the tissue '
+                        'into fifths (band 1 highest). Tied values can make '
+                        'the share differ (a warning says so).'),
             'displayOrder': 8,
         },
         'Threshold': {
@@ -174,7 +181,9 @@ def interface(image, apiUrl, token):
             'default': '',
             'tooltip': ('Add this tag to every member cell. Empty: no tag. '
                         'The tag belongs to this tool: a re-run with Replace '
-                        'previous run removes it from every object first.'),
+                        'previous run and Create regions on removes the '
+                        'previous run\'s member tag from every point and '
+                        'polygon carrying it, even ones tagged by hand.'),
             'displayOrder': 13,
         },
         'Save map layer': {
@@ -187,8 +196,9 @@ def interface(image, apiUrl, token):
         'Create regions': {
             'type': 'checkbox',
             'default': True,
-            'tooltip': ('Off: save the map only, to choose a threshold in the '
-                        'Map Layers palette before making regions.'),
+            'tooltip': ('Property mode, off: save the map only, to choose a '
+                        'threshold in the Map Layers palette before making '
+                        'regions. Proximity mode needs it on.'),
             'displayOrder': 15,
         },
         'Replace previous run': {
@@ -300,11 +310,10 @@ def parse_settings(workerInterface, params):
             wi.get('Threshold type'), 'Threshold type', hotspot.THRESHOLD_TYPES)
         if threshold_type != 'Quantile bands (5)':
             threshold = _number(wi.get('Threshold'), 'Threshold')
-            if threshold_type in hotspot.PERCENT_TYPES and not (
-                    0 < threshold <= 100):
-                raise ValueError(
-                    f"'Threshold' is a percent for {threshold_type!r}: it "
-                    f"must be above 0 and at most 100, got {threshold:g}.")
+            try:
+                hotspot.check_threshold(threshold_type, threshold)
+            except ValueError as exc:
+                raise ValueError(f"'Threshold': {exc}.") from exc
         if statistic == 'Fraction above cutoff':
             cutoff = _number(wi.get('Cutoff', 0), 'Cutoff')
         if statistic != 'Density' and not property_path:
@@ -321,6 +330,14 @@ def parse_settings(workerInterface, params):
             'The job has no tool id, which marks this tool\'s regions and map '
             'for re-runs. Run the tool from NimbusImage.')
 
+    create_regions = _checkbox(wi, 'Create regions', True)
+    save_map = _checkbox(wi, 'Save map layer', True)
+    if not create_regions and (mode != 'Property hotspot' or not save_map):
+        raise ValueError(
+            "These settings write nothing: turn on 'Create regions'"
+            + (" or 'Save map layer'." if mode == 'Property hotspot' else
+               " (Proximity mode saves no map)."))
+
     output_tags = params.get('tags') or []
     if not isinstance(output_tags, list):
         output_tags = []
@@ -332,8 +349,8 @@ def parse_settings(workerInterface, params):
         min_seeds=int(math.ceil(min_seeds)), min_area=min_area,
         connect=_checkbox(wi, 'Connect members to region', True),
         member_tag=str(wi.get('Tag members') or '').strip(),
-        save_map=_checkbox(wi, 'Save map layer', True),
-        create_regions=_checkbox(wi, 'Create regions', True),
+        save_map=save_map,
+        create_regions=create_regions,
         replace=_checkbox(wi, 'Replace previous run', True),
         tool_id=tool_id.strip(),
         output_tags=[t for t in output_tags if isinstance(t, str)],
@@ -388,6 +405,39 @@ def value_at_path(values, property_id, subkeys, label=None):
     return node
 
 
+def sub_key_hint(annotationClient, datasetId, annotation_ids, property_id,
+                 subkeys, label):
+    """Why no cell has a value at a property path: the keys that exist where
+    the path stops matching, read from a sample of the cells."""
+    gc = annotationClient.client
+    documents = gc.post('annotation_property_values/batch', json={
+        'datasetId': datasetId, 'annotationIds': annotation_ids[:500],
+        'propertyPaths': [[property_id]]}) or []
+    keys, depth = set(), 0
+    for document in documents:
+        node = (document.get('values') or {}).get(property_id)
+        level = 0
+        for key in subkeys:
+            if not isinstance(node, dict) or key not in node:
+                break
+            node, level = node[key], level + 1
+        if isinstance(node, dict):
+            if level > depth:
+                keys, depth = set(), level
+            if level == depth:
+                keys.update(node)
+    path = '/'.join([label] + list(subkeys))
+    if not documents:
+        return (f"No cell has a value for {label!r}: compute that property "
+                f"for these cells first.")
+    if keys:
+        prefix = '/'.join([label] + list(subkeys[:depth]))
+        listed = ', '.join(repr(k) for k in sorted(keys))
+        return (f"No cell has a number at {path!r}. The keys under "
+                f"{prefix!r} are: {listed}.")
+    return f"No cell has a number at {path!r}."
+
+
 def _as_finite(value):
     if isinstance(value, bool) or value is None:
         return None
@@ -411,7 +461,10 @@ def load_properties(annotationClient, datasetId, params):
             v['configurationId'] for v in views if v.get('configurationId')))
     property_ids = []
     for configuration_id in configuration_ids:
-        configuration = gc.get(f'upenn_collection/{configuration_id}')
+        try:
+            configuration = gc.get(f'upenn_collection/{configuration_id}')
+        except HttpError:
+            continue  # a view can outlive its deleted configuration
         property_ids.extend(
             (configuration.get('meta') or {}).get('propertyIds') or [])
     property_ids = list(OrderedDict.fromkeys(property_ids))
@@ -439,6 +492,13 @@ def fetch_values(annotationClient, datasetId, annotation_ids, property_id,
 
 # --- Cells -----------------------------------------------------------------------
 
+def tag_query(tags):
+    """The ``tags`` query value: JSON, URL-encoded. The client pastes it into
+    the URL as is, so a tag with ``+``, ``&``, ``#`` or ``%`` would otherwise
+    reach the server altered or cut off."""
+    return urllib.parse.quote(json.dumps(tags), safe='')
+
+
 def load_tagged(annotationClient, datasetId, tags):
     """Points and polygons carrying ANY of ``tags``.
 
@@ -449,7 +509,7 @@ def load_tagged(annotationClient, datasetId, tags):
     for tag in tags:
         for shape in ('point', 'polygon'):
             for annotation in annotationClient.getAnnotationsByDatasetId(
-                    datasetId, shape=shape, tags=json.dumps([tag])) or []:
+                    datasetId, shape=shape, tags=tag_query([tag])) or []:
                 found.setdefault(annotation['_id'], annotation)
     return annotation_tools.get_annotations_with_tags(
         list(found.values()), tags, exclusive=False)
@@ -497,8 +557,11 @@ def seed_geometry(annotation):
     return Point(coords[0])
 
 
-def usable(annotation_list):
-    return [a for a in annotation_list if a.get('coordinates')]
+def usable(annotation_list, run_tag):
+    """Objects with coordinates, leaving out this tool's own earlier regions
+    (their output tags may include a cell or seed tag)."""
+    return [a for a in annotation_list
+            if a.get('coordinates') and run_tag not in (a.get('tags') or [])]
 
 
 # --- Labels ------------------------------------------------------------------------
@@ -548,14 +611,16 @@ def _chunks(items, size):
 def previous_regions(annotationClient, datasetId, run_tag):
     """This tool's earlier region polygons: exactly the run tag, nothing else."""
     found = annotationClient.getAnnotationsByDatasetId(
-        datasetId, shape='polygon', tags=json.dumps([run_tag])) or []
+        datasetId, shape='polygon', tags=tag_query([run_tag])) or []
     return [a for a in found if run_tag in (a.get('tags') or [])]
 
 
-def delete_previous_maps(gc, datasetId, tool_id):
-    for item in gc.listItem(datasetId):
+def delete_previous_maps(gc, datasetId, tool_id, keep):
+    """Delete this tool's maps except ``keep`` (the one just uploaded)."""
+    for item in list(gc.listItem(datasetId)):
         meta = (item.get('meta') or {}).get('nimbusScalarMap')
-        if isinstance(meta, dict) and meta.get('toolId') == tool_id:
+        if (isinstance(meta, dict) and meta.get('toolId') == tool_id
+                and item['_id'] != keep):
             gc.delete(f'item/{item["_id"]}')
 
 
@@ -592,7 +657,7 @@ def update_member_tags(annotationClient, datasetId, strip_tags, member_tag,
     return len(updates)
 
 
-def upload_map(gc, datasetId, settings, grids, percentiles, meta):
+def upload_map(gc, datasetId, settings, grids, meta):
     import numpy as np
 
     safe_id = re.sub(r'[^A-Za-z0-9_-]', '_', settings.tool_id)
@@ -616,8 +681,10 @@ def _fail(message, exc):
 def compute(datasetId, apiUrl, token, params):
     """See the module docstring and HOTSPOT_REGIONS.md.
 
-    Everything is computed before anything is deleted, so a run that fails
-    (an unknown property, say) leaves the previous run in place.
+    Everything is computed before anything is written, and the new regions
+    and map are written before the previous run's are deleted, so a run that
+    fails (an unknown property, no cells, a failed upload) leaves the
+    previous run in place.
     """
     import numpy as np
 
@@ -633,25 +700,28 @@ def compute(datasetId, apiUrl, token, params):
         apiUrl=apiUrl, token=token, datasetId=datasetId)
     size_x = float(tileClient.tiles['sizeX'])
     size_y = float(tileClient.tiles['sizeY'])
+    bounds = (0.0, 0.0, size_x, size_y)
 
     pixel_size = ((params.get('scales') or {}).get('pixelSize'))
     radius_px, unit, um_per_px = hotspot.radius_to_pixels(
         settings.radius, pixel_size)
     if um_per_px is None:
         sendWarning('No pixel size: radius read as pixels',
-                    f'The dataset has no usable pixel size ({pixel_size!r}), '
-                    f'so Radius is {_fmt(settings.radius)} pixels and areas '
-                    f'are in pixels².')
+                    info=f'The dataset has no usable pixel size '
+                         f'({pixel_size!r}), so Radius is '
+                         f'{_fmt(settings.radius)} pixels and areas are in '
+                         f'pixels².')
     pixel_area = um_per_px ** 2 if um_per_px else 1.0
     min_area_px = settings.min_area / pixel_area
 
     sendProgress(0.0, 'Hotspot regions', 'Loading cells')
-    cells = usable(load_tagged(annotationClient, datasetId, settings.cell_tags))
+    cells = usable(load_tagged(annotationClient, datasetId,
+                               settings.cell_tags), settings.run_tag)
     if not cells:
-        sendWarning('No cells found',
-                    f'No points or polygons with tag(s) '
-                    f'{", ".join(settings.cell_tags)}.')
-        return
+        _fail('No cells found', ValueError(
+            f'No points or polygons with tag(s) '
+            f'{", ".join(settings.cell_tags)}. Nothing was changed; the '
+            f'previous run is kept.'))
     known = {a['_id']: a for a in cells}
     cell_points = centroids(cells)
     by_location = OrderedDict()
@@ -672,21 +742,28 @@ def compute(datasetId, apiUrl, token, params):
                                                  properties)
                 property_label = '/'.join([prop['name'].strip()] + subkeys)
                 sendProgress(0.1, 'Hotspot regions', 'Loading property values')
-                raw = fetch_values(annotationClient, datasetId,
-                                   [a['_id'] for a in cells], prop['_id'],
-                                   subkeys, label=prop['name'].strip())
+                cell_ids = [a['_id'] for a in cells]
+                raw = fetch_values(annotationClient, datasetId, cell_ids,
+                                   prop['_id'], subkeys,
+                                   label=prop['name'].strip())
+                values = np.array([
+                    _as_finite(raw.get(a['_id'])) for a in cells],
+                    dtype=object)
+                has_value = np.array([v is not None for v in values])
+                if not has_value.any():
+                    # A misspelled sub-key reads as "no values": say so.
+                    raise ValueError(sub_key_hint(
+                        annotationClient, datasetId, cell_ids, prop['_id'],
+                        subkeys, prop['name'].strip()))
             except ValueError as exc:
                 _fail('Could not read the property', exc)
-            values = np.array([
-                _as_finite(raw.get(a['_id'])) for a in cells], dtype=object)
-            has_value = np.array([v is not None for v in values])
             dropped = int((~has_value).sum())
             if dropped:
                 sendWarning(
                     f'{dropped} cells have no usable value',
-                    f'{dropped} of {len(cells)} cells have no finite value for '
-                    f'{property_label}; they are left out of the map but can '
-                    f'still be region members.')
+                    info=f'{dropped} of {len(cells)} cells have no finite '
+                         f'value for {property_label}; they are left out of '
+                         f'the map but can still be region members.')
             values = np.array([v if v is not None else np.nan
                                for v in values], dtype=np.float64)
 
@@ -709,13 +786,14 @@ def compute(datasetId, apiUrl, token, params):
             if grid.support.any():
                 grids[location] = grid
         if not grids:
-            sendWarning('Nothing to map',
-                        'No cell has a usable value for the map.')
-            return
+            _fail('Nothing to map', ValueError(
+                'No cell contributes to the map. Nothing was changed; the '
+                'previous run is kept.'))
         percentiles = hotspot.pooled_percentiles(
             [g.values for g in grids.values()])
 
         if settings.create_regions:
+            selected_masks = OrderedDict()  # label -> masks over locations
             for n, (location, grid) in enumerate(grids.items()):
                 sendProgress(0.6 + 0.2 * n / len(grids), 'Hotspot regions',
                              f'Finding regions in {map_key(location)}')
@@ -723,26 +801,35 @@ def compute(datasetId, apiUrl, token, params):
                 selections = hotspot.select_regions(
                     grid.values, settings.threshold_type, settings.threshold,
                     percentiles)
-                groups = hotspot.masks_to_polygons(
-                    [s.mask for s in selections], grid.h,
+                for selection in selections:
+                    selected_masks.setdefault(selection.label, []).append(
+                        selection.mask)
+                groups = hotspot.masks_to_regions(
+                    [s.mask for s in selections], grid.h, bounds=bounds,
                     min_area_px=min_area_px)
-                for selection, polygons in zip(selections, groups):
-                    members = hotspot.points_in_polygons(polygons,
-                                                         cell_points[rows])
-                    for polygon, idx in zip(polygons, members):
-                        regions.append({
-                            'location': location, 'polygon': polygon,
-                            'label': selection.label,
-                            'member_ids': [cells[i]['_id'] for i in rows[idx]],
-                        })
+                found = [(selection, region)
+                         for selection, group in zip(selections, groups)
+                         for region in group]
+                # All of the location's regions at once, so a cell on the
+                # edge two regions (or bands) share joins only one.
+                members = hotspot.points_in_polygons(
+                    [region.outline for _, region in found],
+                    cell_points[rows])
+                for (selection, region), idx in zip(found, members):
+                    regions.append({
+                        'location': location, 'polygon': region.polygon,
+                        'label': selection.label,
+                        'member_ids': [cells[i]['_id'] for i in rows[idx]],
+                    })
+            warn_about_ties(settings, list(grids.values()), selected_masks)
     else:
         seeds = usable(load_tagged(annotationClient, datasetId,
-                                   settings.seed_tags))
+                                   settings.seed_tags), settings.run_tag)
         if not seeds:
-            sendWarning('No seed cells found',
-                        f'No points or polygons with seed tag(s) '
-                        f'{", ".join(settings.seed_tags)}.')
-            return
+            _fail('No seed cells found', ValueError(
+                f'No points or polygons with seed tag(s) '
+                f'{", ".join(settings.seed_tags)}. Nothing was changed; the '
+                f'previous run is kept.'))
         for annotation in seeds:
             known.setdefault(annotation['_id'], annotation)
         seeds_by_location = OrderedDict()
@@ -757,7 +844,7 @@ def compute(datasetId, apiUrl, token, params):
             found = hotspot.proximity_regions(
                 [seed_geometry(a) for a in located], radius_px,
                 min_seeds=settings.min_seeds, min_area_px=min_area_px,
-                bounds=(0.0, 0.0, size_x, size_y))
+                bounds=bounds)
             rows = np.array(by_location.get(location, []), dtype=np.int64)
             members = hotspot.points_in_polygons(
                 [r.polygon for r in found], cell_points[rows])
@@ -777,24 +864,21 @@ def compute(datasetId, apiUrl, token, params):
             f'region area, or turn off Create regions to look at the map '
             f'first.'))
 
-    # --- Writes: delete the previous run, then write this one. ---
+    # --- Writes: this run first, then delete the previous run's. ---
     sendProgress(0.8, 'Hotspot regions', 'Saving')
+    written = []
     if settings.create_regions:
-        strip_tags, old_ids = [], []
-        if settings.replace:
-            old = previous_regions(annotationClient, datasetId,
-                                   settings.run_tag)
-            old_ids = [a['_id'] for a in old]
-            strip_tags = _unique(
-                t[len(MEMBER_TAG_PREFIX):] for a in old for t in a['tags']
-                if t.startswith(MEMBER_TAG_PREFIX))
-            for chunk in _chunks(old_ids, DELETE_BATCH_SIZE):
-                annotationClient.deleteMultipleAnnotations(chunk)
+        old = (previous_regions(annotationClient, datasetId, settings.run_tag)
+               if settings.replace else [])
+        old_ids = [a['_id'] for a in old]
+        strip_tags = _unique(
+            t[len(MEMBER_TAG_PREFIX):] for a in old for t in a['tags']
+            if t.startswith(MEMBER_TAG_PREFIX))
 
         if not regions:
             sendWarning('No regions found',
-                        f'No region passed the threshold and size limits '
-                        f'({description}).')
+                        info=f'No region passed the threshold and size '
+                             f'limits ({description}).')
         created = []
         if regions:
             new_annotations = []
@@ -830,15 +914,18 @@ def compute(datasetId, apiUrl, token, params):
             for chunk in _chunks(connections, CONNECTION_BATCH_SIZE):
                 annotationClient.createMultipleConnections(chunk)
 
+        # Deleting a region also deletes its connections.
+        for chunk in _chunks(old_ids, DELETE_BATCH_SIZE):
+            annotationClient.deleteMultipleAnnotations(chunk)
+
         member_ids = _unique(m for r in regions for m in r['member_ids'])
         if strip_tags or (settings.member_tag and member_ids):
             update_member_tags(annotationClient, datasetId, strip_tags,
                                settings.member_tag, member_ids, known,
                                skip_ids=set(old_ids))
+        written.append(f'{len(regions)} regions')
 
     if settings.property_mode and settings.save_map:
-        if settings.replace:
-            delete_previous_maps(gc, datasetId, settings.tool_id)
         first = next(iter(grids.values()))
         finite = np.concatenate([g.values[np.isfinite(g.values)]
                                  for g in grids.values()])
@@ -865,11 +952,41 @@ def compute(datasetId, apiUrl, token, params):
             'percentiles': percentiles,
             'units': map_units(settings.statistic, unit),
         }
-        upload_map(gc, datasetId, settings, grids, percentiles, meta)
+        item_id = upload_map(gc, datasetId, settings, grids, meta)
+        if settings.replace:
+            delete_previous_maps(gc, datasetId, settings.tool_id,
+                                 keep=item_id)
+        written.append('map saved')
 
-    sendProgress(1.0, 'Hotspot regions',
-                 f'{len(regions)} regions' if settings.create_regions
-                 else 'Map saved')
+    sendProgress(1.0, 'Hotspot regions', ', '.join(written))
+
+
+def warn_about_ties(settings, grids, selected_masks):
+    """Warn when ties at a cutoff make the selected share of tissue differ
+    from the requested one (spec §8: the map panel shows both)."""
+    arrays = [g.values for g in grids]
+    if settings.threshold_type in hotspot.PERCENT_TYPES:
+        requested = float(settings.threshold)
+        selected = hotspot.selected_percent(arrays, selected_masks[None])
+        if abs(selected - requested) > TIE_WARNING_POINTS:
+            sendWarning(
+                'Ties at the cutoff',
+                info=f'{_fmt(requested)}% of tissue requested, '
+                     f'{selected:.0f}% selected: many grid cells share the '
+                     f'cutoff value (ties), so the regions cover a different '
+                     f'share than requested.')
+    elif settings.threshold_type == 'Quantile bands (5)':
+        shares = {label: hotspot.selected_percent(arrays, masks)
+                  for label, masks in selected_masks.items()}
+        expected = 100.0 / hotspot.NUM_BANDS
+        if any(abs(share - expected) > TIE_WARNING_POINTS
+               for share in shares.values()):
+            listed = ', '.join(f'{label} {share:.0f}%'
+                               for label, share in shares.items())
+            sendWarning(
+                'Ties between bands',
+                info=f'Each band should hold {_fmt(expected)}% of tissue, '
+                     f'but tied values give {listed}.')
 
 
 if __name__ == '__main__':
