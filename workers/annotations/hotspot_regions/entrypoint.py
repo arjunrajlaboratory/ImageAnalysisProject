@@ -929,12 +929,13 @@ def compute(datasetId, apiUrl, token, params):
         first = next(iter(grids.values()))
         finite = np.concatenate([g.values[np.isfinite(g.values)]
                                  for g in grids.values()])
-        name_label = property_label or 'Cell density'
+        # Density has no property: "Cell density", not "Cell density density".
+        name_label = (f'{property_label} {settings.statistic.lower()}'
+                      if property_label else 'Cell density')
         meta = {
             'version': MAP_VERSION,
             'toolId': settings.tool_id,
-            'name': (f'{name_label} {settings.statistic.lower()}, '
-                     f'{_fmt(settings.radius)} {unit}'),
+            'name': f'{name_label}, {_fmt(settings.radius)} {unit}',
             'property': property_label,
             'statistic': settings.statistic,
             'cutoff': (settings.cutoff

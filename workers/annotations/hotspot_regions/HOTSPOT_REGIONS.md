@@ -181,7 +181,7 @@ on the regions, and CSV/JSON export.
   |---|---|
   | `version` | `1` |
   | `toolId` | the tool's id, never empty (the palette matches a re-run's map to the one it replaces by it) |
-  | `name` | e.g. `Blob metrics/Area mean, 50 µm`, `Cell density density, 30 µm` |
+  | `name` | e.g. `Blob metrics/Area mean, 50 µm`, `Cell density, 30 µm` |
   | `property` | the resolved property path, or `null` for `Density` |
   | `statistic`, `cutoff` | the statistic; the cutoff for `Fraction above cutoff`, else `null` |
   | `cellTags`, `radius`, `radiusUnit` | as run; `radiusUnit` is `µm`, or `px` without a pixel size |

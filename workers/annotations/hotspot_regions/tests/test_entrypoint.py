@@ -584,7 +584,8 @@ def test_saved_map_follows_the_layer_contract(server, run):
     rows, cols = meta['shape']
     assert rows * cols <= 32 * 1024 * 1024
     assert rows == math.ceil(1000 / meta['gridSpacingPx'])
-    assert meta['name'] and meta['units'] is not None
+    assert meta['name'] == 'Blob metrics/Area mean, 20 µm'
+    assert meta['units'] is not None
     json.dumps(meta, allow_nan=False)
 
     # The regions were cut at percentiles[80], the layer's "top 20%".
@@ -655,6 +656,8 @@ def test_density_needs_no_property(server, run):
     meta = server.map_items()[0]['meta']['nimbusScalarMap']
     assert meta['statistic'] == 'Density' and meta['property'] is None
     assert meta['units'] == 'cells/µm²'
+    # Named for what it shows, not "Cell density density".
+    assert meta['name'] == 'Cell density, 20 µm'
     assert server.value_batch_sizes == []
 
 
