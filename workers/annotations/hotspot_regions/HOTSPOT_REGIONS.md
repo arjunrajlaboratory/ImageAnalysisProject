@@ -49,7 +49,7 @@ from the density of one cell type to any per-cell metric:
    tissue beyond the image is unobserved, not empty (the paper's edge
    correction). Without it, tissue that fills the image reads about half as
    dense along the border, and `Bottom percent` and `band 5` trace the image
-   frame. This departs from the spec's plain `Ŵ / (h² · pixelArea)`.
+   frame. The spec (§4.1 step 4) specifies the same correction.
 4. **Support (tissue) mask.** Only grid cells with at least half a lone
    cell's kernel peak nearby are tissue (an isolated cell's support ends near
    1.2σ). The peak is taken from the discrete kernel, so a radius far below
