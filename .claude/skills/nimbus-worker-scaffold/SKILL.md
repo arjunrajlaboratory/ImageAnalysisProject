@@ -165,6 +165,11 @@ drifts. Do all of these:
        profiles: ["test"]
    ```
 
+   `depends_on` must name exactly the base image the Dockerfile is built
+   `FROM` (`worker-base`, `image-processing-base` or `test-worker-base`;
+   nothing for a CUDA or `ubuntu` base). `tests/test_compose_base_images.py`
+   checks it in CI.
+
 2. **`WORKERNAME.md`** — a hand-written doc in the worker directory (uppercase,
    e.g. `MY_WORKER.md`). Cover: title/description, how it works, an interface
    parameter table, computed properties (property workers), implementation

@@ -487,6 +487,7 @@ pixelSize = params['scales']['pixelSize']  # {'unit': 'mm', 'value': 0.000219}
 - Test workers (random_squares, sample_interface) use `nimbusimage/test-worker-base:latest`, a micromamba-based image using only conda-forge (avoids Anaconda ToS issues)
 - Docker labels identify worker type: `isPropertyWorker`, `isAnnotationWorker`, `annotationShape`, `interfaceName`, `interfaceCategory`
 - Every worker's Dockerfile (production `Dockerfile` and any `Dockerfile_M1` variant, in the **final** stage for multi-stage builds) must set an explicit `isGPUWorker="true"` or `isGPUWorker="false"` label — the NimbusImage dispatcher reads it to route the job to the `gpu` or `cpu` Celery queue. An unlabeled image falls back to the `gpu` queue and logs a warning in prod, so never leave it unset on a new worker.
+- Each service's `depends_on` in `docker-compose.yml` must list **exactly** the base images (`worker-base`, `image-processing-base`, `test-worker-base`) its production Dockerfile is built `FROM` (a templated `${DOCKERFILE:-Dockerfile}` path counts as its default). A one-off build of a single worker builds only the bases it declares: a missing base breaks that build, and an extra one costs a needless base build (~20–30 min for `image-processing-base`). `tests/test_compose_base_images.py` enforces this in CI.
 - Architecture-aware builds: `Dockerfile` (x86_64/production) and `Dockerfile_M1` (arm64/Mac development)
 - GPU workers (deconwolf, condensatenet, etc.) use NVIDIA CUDA base images by default
   - Set `MAC_DEVELOPMENT_MODE=true` to build CPU-only versions on Mac
@@ -540,7 +541,9 @@ The lightweight `package-tests` job still runs in CI: it installs and runs
 `pytest` for the shared Python packages (`annotation_utilities`,
 `worker_client`) natively. These are packages installed *into* worker images
 rather than workers with their own image, so they have no docker-compose
-`*_test` service and are tested directly with pytest.
+`*_test` service and are tested directly with pytest. The same job runs the
+repository-level checks in `tests/` (e.g. that each compose service's
+`depends_on` matches its Dockerfile's base image).
 
 ### Test Workers
 

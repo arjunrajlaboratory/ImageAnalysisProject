@@ -59,6 +59,8 @@ services:
       context: .
       dockerfile: ./workers/annotations/laplacian_of_gaussian/Dockerfile
     image: annotations/laplacian_of_gaussian:latest
+    depends_on:
+      - worker-base
     profiles: ["worker", "annotations"]
 
   # Property workers - blobs
@@ -103,6 +105,8 @@ services:
       context: .
       dockerfile: ./workers/properties/blobs/blob_colony_two_color_intensity_worker/Dockerfile
     image: properties/blob_colony_two_color_intensity:latest
+    depends_on:
+      - worker-base
     profiles: ["worker", "properties"]
 
   blob_point_count:
@@ -167,6 +171,8 @@ services:
       context: .
       dockerfile: ./workers/properties/lines/line_scan_worker/Dockerfile
     image: properties/line_scan_worker:latest
+    depends_on:
+      - worker-base
     profiles: ["worker", "properties"]
 
   # Image processing workers
@@ -248,8 +254,9 @@ services:
       dockerfile: ./workers/annotations/deconwolf/${DOCKERFILE:-Dockerfile}
     image: annotations/deconwolf:latest
     profiles: ["worker", "image-processing"]
-    depends_on:
-      - image-processing-base
+    # No base: the production Dockerfile is FROM nvidia/cuda. Dockerfile_M1
+    # (Mac builds) is FROM image-processing-base, which build_workers.sh
+    # always builds first.
 
   # AI workers
   ai_analysis:
