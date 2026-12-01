@@ -27,6 +27,15 @@ services:
       - worker-base
     profiles: ["worker", "annotations"]
 
+  hotspot_regions:
+    build:
+      context: .
+      dockerfile: ./workers/annotations/hotspot_regions/Dockerfile
+    image: annotations/hotspot_regions:latest
+    depends_on:
+      - worker-base
+    profiles: ["worker", "annotations"]
+
   connect_sequential:
     build:
       context: .
@@ -313,6 +322,15 @@ services:
     image: annotations/connect_to_nearest:test
     depends_on:
       - connect_to_nearest
+    profiles: ["test"]
+
+  hotspot_regions_test:
+    build:
+      context: .
+      dockerfile: ./workers/annotations/hotspot_regions/tests/Dockerfile_Test
+    image: annotations/hotspot_regions:test
+    depends_on:
+      - hotspot_regions
     profiles: ["test"]
 
   connect_sequential_test:
